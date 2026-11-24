@@ -11,6 +11,32 @@ builds and used as [Jenkins Shared Library](https://www.jenkins.io/doc/book/pipe
 See <https://cwiki.apache.org/confluence/display/SLING/Sling+Jenkins+Setup>
 for more info.
 
+## Build only changed modules on pull requests
+
+For multi-module repositories, opt in via the root `.sling-module.json`:
+
+```json
+{
+  "jenkins": {
+    "buildChangedModules": true
+  }
+}
+```
+
+Jenkins compares the checkout with its merge base with the PR target. When all changes map to
+leaf modules declared in the root Maven reactor, the sanity check and build matrix run with
+`-pl <module paths> -am`. This includes required reactor prerequisites, not unchanged modules
+that depend on the selected modules. SonarCloud analysis is skipped for these partial builds.
+
+The flag defaults to `false` and does not affect non-PR builds. Jenkins uses its normal Maven
+commands if the diff is unavailable or empty, changes fall outside leaf modules (including root or
+aggregator changes), or custom Maven options, extensions or profiles make reactor selection uncertain.
+
+A partial build includes `module <path>` (or `modules <paths>` for several) in its Jenkins build
+name and reports a check with that name through the Jenkins Checks API. Without a configured
+GitHub Checks publisher with Checks write permission, the scope is visible only in Jenkins.
+The existing Jenkins commit status is unchanged.
+
 ## Test Changes
 
 As changes to master are active immediately on all jobs, it is recommended to test any changes in the Jenkins Shared Library by pushing them to a dedicated branch (in this example named `mybranch`) and then reference that branch from within a branch of any other project, by using a `Jenkinsfile` explicitly via `@Library` as follows

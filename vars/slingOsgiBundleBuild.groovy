@@ -23,6 +23,7 @@ def call(Map params = [:]) {
         archivePatterns: [],
         mavenGoal: '',
         additionalMavenParams: '',
+        buildChangedModules: false,
         rebuildFrequency: '@weekly',
         enabled: true,
         emailRecipients: [],
@@ -32,6 +33,7 @@ def call(Map params = [:]) {
         buildTimeout: 30 // default timeout in minutes
     ]
     boolean shouldDeploy = false
+    List<String> changedModules = []
     node(globalConfig.mainNodeLabel) {
         timeout(time:5, unit: 'MINUTES') {
             stage('Init') {
@@ -54,6 +56,10 @@ def call(Map params = [:]) {
                 }
                 echo "Final job config: ${jobConfig}"
                 shouldDeploy = getShouldDeploy()
+                if ( jobConfig.enabled && jobConfig.buildChangedModules == true &&
+                        env.CHANGE_ID && env.CHANGE_TARGET && !isOnMainBranch() ) {
+                    changedModules = selectChangedModules(jobConfig)
+                }
             }
         }
     }
@@ -78,8 +84,9 @@ def call(Map params = [:]) {
     }
 
     if ( jobConfig.enabled ) {
+        String reactorArgs = changedModules ? " -pl ${changedModules.join(',')} -am" : ''
         def helper = new SlingJenkinsHelper()
-        helper.runWithErrorHandling(jobConfig, {
+        def build = {
             // the reference build is always the first one, and the only one to deploy, archive artifacts, etc
             // usually this is the build done with the oldest JDK version, to ensure maximum compatibility
             boolean isReferenceStage = true
@@ -90,7 +97,7 @@ def call(Map params = [:]) {
             // parallel execution of all build jobs
             jobConfig.jdks.each { jdkVersion -> 
                 jobConfig.operatingSystems.each { operatingSystem ->
-                    stageDefinition = defineStage(globalConfig, jobConfig, jdkVersion, operatingSystem, isReferenceStage, shouldDeploy)
+                    stageDefinition = defineStage(globalConfig, jobConfig, jdkVersion, operatingSystem, isReferenceStage, shouldDeploy, reactorArgs)
                     if ( isReferenceStage ) {
                         referenceJdkVersion = jdkVersion
                     }
@@ -109,7 +116,7 @@ def call(Map params = [:]) {
                         withMaven(maven: globalConfig.mvnVersion,
                             jdk: jenkinsJdkLabel(referenceJdkVersion, globalConfig),
                             publisherStrategy: 'EXPLICIT') {
-                                String mvnCommand = "mvn --show-version -U -B -e clean compile ${additionalMavenParams(jobConfig)}"
+                                String mvnCommand = "mvn --show-version -U -B -e clean compile ${additionalMavenParams(jobConfig)}${reactorArgs}"
                                 if (isUnix()) {
                                     sh mvnCommand
                                 } else {
@@ -132,9 +139,116 @@ def call(Map params = [:]) {
                     }
                 }
             }
-        })
+        }
+        String checkName = changedModules ? moduleCheckName(changedModules) : ''
+        if ( checkName ) {
+            currentBuild.displayName = "#${env.BUILD_NUMBER} (${checkName})"
+        }
+        try {
+            helper.runWithErrorHandling(jobConfig, build)
+        } finally {
+            if ( checkName ) {
+                publishModuleCheck(checkName, changedModules)
+            }
+        }
     } else {
         echo "Job is disabled, not building"
+    }
+}
+
+def selectChangedModules(def jobConfig) {
+    try {
+        // Do not combine two independent sources of reactor selection or execute a custom Maven root.
+        def reactorOptions = /(?:^|\s)(?:-pl|--projects|-am|-amd|--also-make(?:-dependents)?|-N|--non-recursive|-rf|--resume-from|-f|--file)(?:[=\s]|$)/
+        if ( fileExists('.mvn/maven.config') || fileExists('.mvn/extensions.xml') ||
+                additionalMavenParams(jobConfig) =~ reactorOptions || jobConfig.mavenGoal =~ reactorOptions ) {
+            echo 'Building full Maven reactor: custom Maven reactor options may be in use.'
+            return []
+        }
+
+        // Jenkins changelogs are relative to the previous build, not the PR target. Fetch the
+        // target explicitly so head and merge checkouts work without relying on a cached ref.
+        String diff = sh(returnStdout: true, script: '''
+            set -e
+            test "$(git rev-parse --is-shallow-repository)" = false
+            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --no-recurse-submodules origin "refs/heads/$CHANGE_TARGET"
+            git diff --merge-base --name-only -z --no-renames FETCH_HEAD HEAD --
+        ''', encoding: 'UTF-8')
+        List<String> modules = changedReactorModules(diff)
+        if ( modules ) {
+            echo "Building changed Maven modules (plus reactor prerequisites): ${modules.join(', ')}"
+        } else {
+            echo 'Building full Maven reactor: the PR changes cannot be limited to reactor modules.'
+        }
+        return modules
+    } catch ( InterruptedException e ) {
+        throw e
+    } catch ( Exception e ) {
+        echo "Building full Maven reactor: could not determine changed modules (${e.message})."
+        return []
+    }
+}
+
+def changedReactorModules(String diff) {
+    if ( !diff ) {
+        return []
+    }
+
+    // Walk only declared reactor modules, not every pom.xml in the checkout (e.g. standalone samples).
+    def projects = [:]
+    def pending = ['']
+    for ( int i = 0; i < pending.size(); i++ ) {
+        String path = pending[i]
+        def pom = readMavenPom(file: path ? "${path}/pom.xml" : 'pom.xml')
+        if ( pom.profiles.any { it.modules } ) {
+            return [] // The reactor may differ across profiles, JDKs or operating systems.
+        }
+        projects[path] = !pom.modules.isEmpty()
+        for ( String module : pom.modules ) {
+            // Paths become Maven arguments on both Unix and Windows. Accept only simple relative directories.
+            if ( !(module ==~ /[A-Za-z0-9_][A-Za-z0-9_.-]*(\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*/) ) {
+                return []
+            }
+            String child = path ? "${path}/${module}" : module
+            if ( pending.contains(child) ) {
+                return []
+            }
+            pending.add(child)
+        }
+    }
+
+    Set<String> changed = [] as Set
+    for ( String file : diff.split('\u0000') ) {
+        String module = ''
+        for ( String candidate : pending ) {
+            if ( candidate.length() > module.length() && file.startsWith(candidate + '/') ) {
+                module = candidate
+            }
+        }
+        if ( !module || projects[module] ) {
+            return [] // Unmapped paths and changes owned by an aggregator may affect other projects.
+        }
+        changed.add(module)
+    }
+    return changed.toList().sort()
+}
+
+def moduleCheckName(List<String> modules) {
+    String name = "${modules.size() == 1 ? 'module' : 'modules'} ${modules.join(', ')}"
+    return name.size() <= 100 ? name : name.take(97) + '...'
+}
+
+def publishModuleCheck(String name, List<String> modules) {
+    def conclusions = [SUCCESS: 'SUCCESS', ABORTED: 'CANCELED', NOT_BUILT: 'SKIPPED']
+    try {
+        publishChecks name: name, conclusion: conclusions[currentBuild.currentResult] ?: 'FAILURE',
+            summary: "Selected Maven modules: ${modules.join(', ')}. Required reactor prerequisites are included via `-am`."
+    } catch ( InterruptedException e ) {
+        throw e
+    } catch ( NoSuchMethodError e ) {
+        echo 'Cannot publish module check: the Jenkins Checks API step is unavailable.'
+    } catch ( Exception e ) {
+        echo "Could not publish module check: ${e.message}"
     }
 }
 
@@ -165,7 +279,7 @@ def additionalMavenParams(def jobConfig) {
         branchConfig.additionalMavenParams : jobConfig.additionalMavenParams
 }
 
-def defineStage(def globalConfig, def jobConfig, def jdkVersion, def operatingSystem, boolean isReferenceStage, boolean shouldDeploy) {
+def defineStage(def globalConfig, def jobConfig, def jdkVersion, def operatingSystem, boolean isReferenceStage, boolean shouldDeploy, String reactorArgs = '') {
 
     def goal = jobConfig.mavenGoal ? jobConfig.mavenGoal : ( isReferenceStage ? "deploy" : "verify" )
     def additionalMavenParams = additionalMavenParams(jobConfig)
@@ -204,7 +318,7 @@ def defineStage(def globalConfig, def jobConfig, def jdkVersion, def operatingSy
                 openTasksPublisher(disabled: !isReferenceStage),
                 dependenciesFingerprintPublisher(disabled: !isReferenceStage)
             ] ) {
-            String mvnCommand = "mvn --show-version -U -B -e clean ${goal} ${additionalMavenParams} -Dci"
+            String mvnCommand = "mvn --show-version -U -B -e clean ${goal} ${additionalMavenParams} -Dci${reactorArgs}"
             if (isUnix()) {
                 sh mvnCommand
             } else {
@@ -233,7 +347,8 @@ def defineStage(def globalConfig, def jobConfig, def jdkVersion, def operatingSy
                 }
                 if ( isReferenceStage ) {
                     // SonarQube must be executed on the same node in order to reuse artifact from the Maven build
-                    if ( jobConfig.sonarQubeEnabled ) {
+                    // A repository-wide scan needs build outputs from the full reactor.
+                    if ( jobConfig.sonarQubeEnabled && !reactorArgs ) {
                         stage('Analyse with SonarCloud') {
                             timeout(time: 30, unit: 'MINUTES') {
                                 analyseWithSonarCloud(globalConfig, jobConfig)
