@@ -41,9 +41,9 @@ import static java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE
 // Serialize only plain Strings/numbers/booleans: Gson would expose a GString's internals.
 @Field private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT)
     .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).disableHtmlEscaping().create()
+@Field private static final int PARENT_SPLIT_VERSION = 35
 
-static Map readParent(Path pom) {
-    def project = new XmlSlurper().parse(pom.toFile())
+static Map parentCoordinates(def project) {
     String namespace = project.namespaceURI()
     require(project.name() == 'project' && namespace in ['', 'http://maven.apache.org/POM/4.0.0'],
         'Expected a Maven project document')
@@ -52,32 +52,62 @@ static Map readParent(Path pom) {
     def result = ['groupId', 'artifactId', 'version'].collectEntries { name ->
         [(name): parent.children().find { it.name() == name && it.namespaceURI() == namespace }.text().trim()]
     }
-    require(result.groupId == 'org.apache.sling' && result.artifactId in ['sling-parent', 'sling-bundle-parent'],
-        'Expected org.apache.sling:sling-parent or sling-bundle-parent')
+    require(result.groupId == 'org.apache.sling' && result.artifactId in ['sling', 'sling-bundle-parent'],
+        'Expected an org.apache.sling:sling or sling-bundle-parent parent')
     require(result.version ==~ /[0-9]+/, 'The Sling parent must have an explicit numeric release version')
     result
 }
 
-static Map selectTarget(Map parent, InputStream metadata) {
+static Map readParent(Path pom) { parentCoordinates(new XmlSlurper().parse(pom.toFile())) }
+
+static String targetArtifact(def project, Map parent) {
+    if (parent.artifactId == 'sling' && parent.version.toBigInteger() < PARENT_SPLIT_VERSION &&
+        project.packaging.text().trim() == 'bundle') {
+        return 'sling-bundle-parent'
+    }
+    parent.artifactId
+}
+
+static Map selectTarget(Map parent, String targetArtifactId, InputStream metadata) {
     def versions = new XmlSlurper().parse(metadata).versioning.versions.version
         .findAll { it.text().trim() ==~ /[0-9]+/ }
         .collect { it.text().trim().toBigInteger() }
     require(!versions.isEmpty(), 'Maven Central metadata contains no released Sling parent versions')
     def target = versions.max()
     require(target >= parent.version.toBigInteger(), "Maven Central's latest release is older than the current parent")
-    parent + [targetVersion: target.toString(), updateRequired: target.toString() != parent.version]
+    boolean sameArtifact = targetArtifactId == parent.artifactId
+    parent + [targetArtifactId: targetArtifactId, targetVersion: target.toString(),
+        updateRequired: !sameArtifact || target.toString() != parent.version,
+        mechanicalUpdate: sameArtifact && parent.version.toBigInteger() >= PARENT_SPLIT_VERSION]
 }
 
 static void checkParent(Map parent, Map expected) {
-    for (String key : ['groupId', 'artifactId']) {
-        require(parent[key] == expected[key], "Parent ${key} changed: expected ${expected[key]}, found ${parent[key]}")
-    }
+    require(parent.groupId == expected.groupId && parent.artifactId == expected.targetArtifactId,
+        "Expected parent ${expected.groupId}:${expected.targetArtifactId}, found ${parent.groupId}:${parent.artifactId}")
     require(parent.version == expected.targetVersion,
         "Expected parent version ${expected.targetVersion}, found ${parent.version} (original version ${expected.version})")
-    require(!expected.updateRequired || parent.version != expected.version, 'The parent version was not updated')
     println expected.updateRequired ?
         "Parent update verified: ${parent.groupId}:${parent.artifactId} ${expected.version} -> ${parent.version}" :
         "No parent update needed: already at released version ${parent.version}"
+}
+
+static void updateParent(Path pom, Map expected) {
+    require(expected.updateRequired && expected.mechanicalUpdate, 'The selected parent is not eligible for a version-only update')
+    require(Files.isRegularFile(pom, NOFOLLOW_LINKS), 'The root POM must be a regular file for a mechanical update')
+    String source = Files.readString(pom)
+    // Locate the literal version without reserializing the POM. Mask XML comments,
+    // CDATA and processing instructions while preserving source offsets.
+    String markup = source.replaceAll(/(?s)<!--.*?-->|<!\[CDATA\[.*?\]\]>|<\?.*?\?>/) { ' ' * it.length() }
+    def parents = markup =~ /(?s)<(?:[\w.-]+:)?parent(?:\s[^<>]*)?>(.*?)<\/(?:[\w.-]+:)?parent\s*>/
+    require(parents.find(), 'Could not locate a literal parent element')
+    int start = parents.start(1)
+    def versions = parents.group(1) =~ /<(?:[\w.-]+:)?version(?:\s[^<>]*)?>\s*([0-9]+)\s*<\/(?:[\w.-]+:)?version\s*>/
+    require(!parents.find() && versions.find() && versions.group(1) == expected.version,
+        'Could not locate the original parent version unambiguously')
+    String updated = source.substring(0, start + versions.start(1)) + expected.targetVersion + source.substring(start + versions.end(1))
+    require(!versions.find(), 'Multiple parent versions found')
+    checkParent(parentCoordinates(new XmlSlurper().parseText(updated)), expected)
+    Files.writeString(pom, updated)
 }
 
 static int runPi(Path inputs) {
@@ -328,7 +358,7 @@ class Publisher {
         git.text('write-tree')
     }
 
-    Map publish(Map plan, Map expected) {
+    Map publish(Map plan, Map expected, Map piAttempt) {
         ['baseCommit', 'forkBranchTip'].each { key ->
             def value = plan[key]
             llmao.require(value ==~ /[0-9a-f]{40}/ || (key == 'forkBranchTip' && value == ''), "Invalid publication plan ${key}")
@@ -341,29 +371,50 @@ class Publisher {
             llmao.require(fetchBase(git) == plan.baseCommit, 'Upstream advanced after verification; rerun against the new base')
             git(['read-tree', plan.baseCommit])
             def tree = snapshotTree(git)
+            boolean piFailed = piAttempt?.result == 'FAILURE'
+            String body = prBody(expected, piAttempt)
             if (tree == git.text('rev-parse', "${plan.baseCommit}^{tree}")) {
-                return [status: 'skipped', reason: 'no-changes', branch: BRANCH]
+                if (!piFailed) return [status: 'skipped', reason: 'no-changes', branch: BRANCH]
+                // GitHub needs a diff. Leave the project untouched and put the
+                // failed no-change attempt's report in the publishing tree only.
+                body += '\n\nPi left no publishable project changes.'
+                String path = 'llmao-parent-upgrade-failure.md'
+                for (int suffix = 2; git.text('ls-files', '--', path); suffix++) {
+                    path = "llmao-parent-upgrade-failure-${suffix}.md"
+                }
+                def blob = new String(git(['hash-object', '-w', '--stdin'], (body + '\n').getBytes(UTF_8)), UTF_8).trim()
+                git(['update-index', '--add', '--cacheinfo', "100644,${blob},${path}"])
+                tree = git.text('write-tree')
             }
             checkFork()
             def pr = openPr()
-            String title = "Update Sling parent to ${expected.targetVersion}"
+            String title = "${piFailed ? 'Attempt to update' : 'Update'} Sling parent to ${expected.targetVersion}"
             def commit = git.text('commit-tree', tree, '-p', plan.baseCommit, '-m', title)
             git(['update-ref', REF, commit])
             // An empty lease requires the branch not to exist; always use the recorded tip.
             git(['push', '--porcelain', "--force-with-lease=${REF}:${plan.forkBranchTip}",
                 urlFor(config.forkRepository), "${REF}:${REF}"])
-            updatePr(pr, title, expected) + [branch: BRANCH, commit: commit]
+            updatePr(pr, title, body) + [branch: BRANCH, commit: commit]
         }
     }
 
-    private Map updatePr(Map pr, String title, Map expected) {
+    private String prBody(Map expected, Map piAttempt) {
+        String body = "Parent upgrade from `${expected.groupId}:${expected.artifactId}:${expected.version}` " +
+            "to `${expected.groupId}:${expected.targetArtifactId}:${expected.targetVersion}`.\n\n"
+        if (piAttempt?.result == 'FAILURE') {
+            body += "**Pi upgrade failed:** ${piAttempt.step} (exit code ${piAttempt.exitCode}). " +
+                'The result requires manual follow-up.'
+        } else {
+            body += piAttempt ? '**Pi upgrade succeeded.** ' : 'Mechanically updated the parent version without Pi. '
+            body += 'Jenkins verified the parent coordinates/version and ran `mvn -B -ntp clean verify` with Java 21.'
+        }
+        if (config.buildUrl ==~ /https?:\/\/[^\s<>]+/) body += "\n\nJenkins build: ${config.buildUrl}"
+        body
+    }
+
+    private Map updatePr(Map pr, String title, String body) {
         def status = pr ? 'reused' : 'created'
         def pulls = "/repos/${config.upstreamRepository}/pulls"
-        String body = "Automated update of `${expected.groupId}:${expected.artifactId}` " +
-            "from ${expected.version} to ${expected.targetVersion}.\n\n" +
-            'Jenkins independently checked the parent coordinates/version and ran ' +
-            '`mvn -B -ntp clean verify` with Java 21.\n\nPlease review the generated changes before merging.'
-        if (config.buildUrl ==~ /https?:\/\/[^\s<>]+/) body += "\n\nJenkins build: ${config.buildUrl}"
         def data = [title: title, body: body]
         if (pr != null) {
             pr = github("${pulls}/${pr.number as long}", data, 'PATCH')
@@ -423,11 +474,16 @@ def token = action == 'publish' ? System.getenv('LLMAO_GITHUB_PAT') : ''
 try {
     switch (action) {
         case 'prepare-parent':
-            def parent = readParent(workspace.resolve('pom.xml'))
-            def metadata = URI.create("https://repo.maven.apache.org/maven2/org/apache/sling/${parent.artifactId}/maven-metadata.xml")
+            def project = new XmlSlurper().parse(workspace.resolve('pom.xml').toFile())
+            def parent = parentCoordinates(project)
+            String artifact = targetArtifact(project, parent)
+            def metadata = URI.create("https://repo.maven.apache.org/maven2/org/apache/sling/${artifact}/maven-metadata.xml")
                 .toURL().openConnection()
             metadata.connectTimeout = metadata.readTimeout = 60_000
-            println metadata.inputStream.withCloseable { JSON.toJson(selectTarget(parent, it)) }
+            println metadata.inputStream.withCloseable { JSON.toJson(selectTarget(parent, artifact, it)) }
+            break
+        case 'update-parent':
+            updateParent(workspace.resolve('pom.xml'), json(inputs.resolve('expected-parent.json')))
             break
         case 'check-parent':
             checkParent(readParent(workspace.resolve('pom.xml')), json(inputs.resolve('expected-parent.json')))
@@ -444,7 +500,8 @@ try {
                 def publisher = new Publisher(config: config, workspace: workspace, github: githubApi(token),
                     environment: gitEnvironment(config, home, token))
                 action == 'prepare-publication' ? publisher.prepare() :
-                    publisher.publish(json(inputs.resolve('publication-plan.json')), json(inputs.resolve('expected-parent.json')))
+                    publisher.publish(json(inputs.resolve('publication-plan.json')), json(inputs.resolve('expected-parent.json')),
+                        json(inputs.resolve('update-result.json')).piAttempt)
             }
             println JSON.toJson(result)
             break

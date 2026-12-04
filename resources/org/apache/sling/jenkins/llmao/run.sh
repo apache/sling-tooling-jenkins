@@ -27,7 +27,7 @@ case "$1" in
         export MAVEN_CONFIG="$HOME/.m2" MAVEN_OPTS="-Duser.home=$HOME" MAVEN_ARGS='-B -ntp'
         mkdir -p "$MAVEN_CONFIG"
         git config --global --add safe.directory /workspace
-        if [[ $1 == in-verify ]]; then exec mvn clean verify; fi
+        if [[ $1 == in-verify ]]; then exec timeout --kill-after=5s 900s mvn clean verify; fi
 
         export PI_CODING_AGENT_DIR=/tmp/pi-agent
         export PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
@@ -43,6 +43,13 @@ case "$1" in
         git -C "$HOME/sling-whiteboard" rev-parse HEAD >&2
         exec timeout --kill-after=5s 1500s "${run_groovy[@]}" pi
         ;;
+    restore-checkout)
+        # This workspace belongs to the dedicated job. HEAD was mounted
+        # read-only during the edit and build, so it is still the tested base.
+        git -C "$LLMAO_WORKSPACE" -c core.hooksPath=/dev/null restore --source=HEAD --staged --worktree -- .
+        git -C "$LLMAO_WORKSPACE" clean -ffdx
+        exit
+        ;;
 esac
 
 action=$1
@@ -53,7 +60,7 @@ options=()
 git_mount=()
 command=("${run_groovy[@]}" "$action")
 case "$action" in
-    prepare-parent|check-parent|verify-build|pi)
+    prepare-parent|update-parent|check-parent|verify-build|pi)
         git_mount=(--mount "type=bind,source=$LLMAO_WORKSPACE/.git,target=/workspace/.git,readonly")
         if [[ $action == pi ]]; then
             options+=(--env LLMAO_PAT --env LLMAO_MODEL --mount "type=bind,source=$LLMAO_REPORT_DIR,target=/reports")

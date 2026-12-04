@@ -18,7 +18,9 @@ def call(Map params = [:]) {
 
     // A dedicated job can use the same library without running the Maven build.
     if ( params.llmaoOnly == true ) {
-        runLlmaoOnlyBuild(globalConfig, params)
+        node(globalConfig.mainNodeLabel) {
+            runLlmaoOnlyBuild(params)
+        }
         return
     }
 
@@ -144,7 +146,7 @@ def call(Map params = [:]) {
     }
 }
 
-def runLlmaoOnlyBuild(def globalConfig, Map params) {
+def runLlmaoOnlyBuild(Map params) {
     def llmaoConfig = [
         llmaoRebuildFrequency: '@weekly',
         llmaoModel: 'gemma4-26b',
@@ -164,9 +166,11 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
         llmaoGitAuthorEmail: 'llmao@jenkins.invalid'
     ]
 
-    node(globalConfig.mainNodeLabel) {
-        timeout(time: 45, unit: 'MINUTES') {
+    ws("${pwd()}@llmao-project") {
+        // Allow both verification attempts, the Pi fallback, and publication.
+        timeout(time: 70, unit: 'MINUTES') {
             stage('Checkout and Load Configuration') {
+                deleteDir()
                 checkout scm
                 if ( fileExists('.sling-module.json') ) {
                     def overrides = readJSON(file: '.sling-module.json', returnPojo: true).jenkins ?: [:]
@@ -219,6 +223,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
             }
 
             def updateStatus
+            def piAttempt
             def publication
             def projectWorkspace = pwd()
             // Keep generated files outside the source checkout; leave the input file untouched.
@@ -260,8 +265,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                                         buildUrl: env.BUILD_URL
                                     ]
                                 }
-                                writeFile file: 'system-prompt.txt', text: 'You are a coding assistant working on the checked-out project. Follow the relevant supplied Apache Sling skills; use update-sling-parent-pom for upgrades to the most recent released parent POM version. Read /inputs/expected-parent.json for the independently selected parent coordinates and targetVersion; keep the parent coordinates unchanged and upgrade to that target version. Complete the requested update and its required verification. Java 21 is the only available JDK; mvn and mvn21 both run Maven with Java 21. Do not stage, unstage, commit, push, switch branches, or change Git metadata. Give a concise summary of the changes and verification, including any failures. Jenkins independently checks the parent version and runs mvn clean verify; your final wording does not determine the job result.', encoding: 'UTF-8'
-                                writeFile file: 'prompt_input.txt', text: contextData, encoding: 'UTF-8'
+                                writeFile file: 'system-prompt.txt', text: 'You are a coding assistant working on the checked-out project. Use the supplied update-sling-parent-pom skill. Read /inputs/expected-parent.json and use exactly the independently selected groupId, targetArtifactId and targetVersion, even if the skill or task text asks you to resolve the latest version again. Complete the requested update and its required verification. Java 21 is the only available JDK; mvn and mvn21 both run Maven with Java 21. Do not stage, unstage, commit, push, switch branches, or change Git metadata. Give a concise summary of the changes and verification, including any failures. Jenkins independently checks the parent and runs mvn clean verify; your final wording does not determine the job result.', encoding: 'UTF-8'
                                 writeJSON file: 'models.json', json: [
                                     providers: [llmao: [
                                         baseUrl: 'https://llm.apache.org/v1',
@@ -302,51 +306,70 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                             // Inputs are mounted read-only for Pi; its writable reports
                             // cannot change the original parent or selected target.
                             writeJSON file: 'inputs/expected-parent.json', json: expectedParent
-                            echo "Parent target: ${expectedParent.groupId}:${expectedParent.artifactId} ${expectedParent.version} -> ${expectedParent.targetVersion}"
+                            echo "Parent target: ${expectedParent.groupId}:${expectedParent.artifactId}:${expectedParent.version} -> ${expectedParent.groupId}:${expectedParent.targetArtifactId}:${expectedParent.targetVersion}"
                         }
-                        stage('Run Pi Task') {
-                            if ( expectedParent.updateRequired ) {
+                        if ( !expectedParent.updateRequired ) {
+                            echo 'No parent update needed; verifying the existing project.'
+                            updateStatus = verifyLlmaoBuild()
+                        } else if ( expectedParent.mechanicalUpdate ) {
+                            stage('Try Mechanical Parent Update') {
+                                updateStatus = llmaoRun('update-parent')
+                            }
+                            if ( updateStatus == 0 )
+                                updateStatus = verifyLlmaoBuild()
+                        }
+                        if ( expectedParent.updateRequired && updateStatus != 0 ) {
+                            stage('Restore Project Checkout') {
+                                echo expectedParent.mechanicalUpdate ?
+                                    "Mechanical update failed (exit code ${updateStatus}); falling back to Pi." :
+                                    'This parent requires migration; falling back to Pi.'
+                                if ( llmaoRun('restore-checkout') != 0 )
+                                    error('Could not restore a clean project checkout for Pi.')
+                            }
+                            updateStatus = null
+                            piAttempt = [result: 'INCOMPLETE']
+                            String step = 'Pi task'
+                            stage('Run Pi Task') {
                                 echo "Model llmao/${llmaoConfig.llmaoModel}, max output tokens=${llmaoConfig.llmaoMaxTokens}"
+                                writeFile file: 'inputs/prompt_input.txt', text: "${contextData}\n\nUpgrade to ${expectedParent.groupId}:${expectedParent.targetArtifactId}:${expectedParent.targetVersion}.", encoding: 'UTF-8'
                                 def piStatus
-                                withCredentials([string(credentialsId: 'llmao-pat', variable: 'LLMAO_PAT')]) {
-                                    piStatus = llmaoRun('pi')
+                                catchError(buildResult: 'SUCCESS', catchInterruptions: false) {
+                                    withCredentials([string(credentialsId: 'llmao-pat', variable: 'LLMAO_PAT')]) {
+                                        piStatus = llmaoRun('pi')
+                                    }
                                 }
-                                if ( piStatus != 0 ) {
-                                    updateStatus = piStatus
-                                    error("Pi did not complete normally (exit code ${piStatus}).")
+                                updateStatus = piStatus == null ? 1 : piStatus
+                            }
+                            if ( updateStatus == 0 ) {
+                                step = 'Parent POM verification'
+                                stage('Verify Parent Update') {
+                                    updateStatus = llmaoRun('check-parent')
                                 }
-                                echo 'Pi completed normally; independently verifying the update.'
-                            } else {
-                                echo 'No parent update needed; skipping Pi and verifying the existing project.'
+                                if ( updateStatus == 0 ) {
+                                    step = 'Maven verification'
+                                    updateStatus = verifyLlmaoBuild()
+                                }
                             }
-                        }
-                        stage('Verify Parent Update') {
-                            def parentStatus = llmaoRun('check-parent')
-                            if ( parentStatus != 0 ) {
-                                updateStatus = parentStatus
-                                error("Parent POM update verification failed (exit code ${parentStatus}).")
-                            }
-                        }
-                        stage('Verify Updated Project') {
-                            timeout(time: 15, unit: 'MINUTES') {
-                                updateStatus = llmaoRun('verify-build')
-                                if ( updateStatus != 0 )
-                                    error("Independent mvn clean verify failed (exit code ${updateStatus}).")
-                            }
+                            piAttempt = updateStatus == 0 ? [result: 'SUCCESS', exitCode: 0] :
+                                [result: 'FAILURE', step: step, exitCode: updateStatus]
+                            echo "Pi upgrade: ${piAttempt.result}${updateStatus != 0 ? " (${step}, exit code ${updateStatus})" : ''}"
                         }
                         if ( publishingConfig.llmaoPublish ) {
                             stage('Publish Pull Request') {
                                 if ( expectedParent.updateRequired ) {
-                                    // A cancellation must not retain Maven's
-                                    // success as the overall publishing result.
-                                    updateStatus = null
+                                    writeJSON file: 'inputs/update-result.json', json: [piAttempt: piAttempt]
+                                    def verifiedStatus = updateStatus
+                                    if ( updateStatus == 0 )
+                                        updateStatus = null
+                                    def publishStatus
                                     withCredentials([string(credentialsId: publishingConfig.llmaoGithubCredentialsId,
                                         variable: 'LLMAO_GITHUB_PAT')]) {
-                                        updateStatus = llmaoRun('publish')
+                                        publishStatus = llmaoRun('publish')
                                     }
-                                    if ( updateStatus != 0 )
-                                        error("Pull request publishing failed (exit code ${updateStatus}).")
-                                    updateStatus = null
+                                    if ( publishStatus != 0 ) {
+                                        updateStatus = publishStatus
+                                        error("Pull request publishing failed (exit code ${publishStatus}).")
+                                    }
                                     publication = readJSON(file: 'publication/pull-request.json', returnPojo: true)
                                     if ( !(publication.status in ['created', 'reused', 'skipped']) )
                                         error('The publishing result has an invalid status.')
@@ -354,12 +377,16 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                                         echo "LLMAO pull request (${publication.status}): ${publication.url}"
                                     else
                                         echo 'No project changes to publish.'
-                                    updateStatus = 0
+                                    updateStatus = verifiedStatus
                                 } else {
                                     publication = [status: 'skipped', reason: 'parent-current']
                                     echo 'No parent update needed; skipping commit, push, and PR creation.'
                                 }
                             }
+                        }
+                        if ( updateStatus != 0 ) {
+                            def failedStep = piAttempt?.step ?: 'Maven verification'
+                            error("${failedStep} failed (exit code ${updateStatus}).")
                         }
                     } finally {
                         try {
@@ -371,7 +398,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                                       "${LLMAO_CONTAINER}-publish" >/dev/null 2>&1 || true
                                 '''
                                 dir(reportDirectory) {
-                                    publishLlmaoUsage(llmaoConfig.llmaoModel, updateStatus, publication)
+                                    publishLlmaoUsage(llmaoConfig.llmaoModel, updateStatus, publication, piAttempt)
                                 }
                             }
                         } finally {
@@ -395,7 +422,13 @@ def llmaoRun(String action, boolean captureJson = false) {
         sh(script: command, returnStatus: true)
 }
 
-def publishLlmaoUsage(def model, def updateStatus, def publication = null) {
+def verifyLlmaoBuild() {
+    stage('Verify Updated Project') {
+        llmaoRun('verify-build')
+    }
+}
+
+def publishLlmaoUsage(def model, def updateStatus, def publication, def piAttempt) {
     def report = fileExists('llmao-usage.json') ? readJSON(file: 'llmao-usage.json', returnPojo: true) : [
         schemaVersion: 1, provider: 'llmao', model: model,
         state: 'unknown', aborted: null, usageStatus: 'unavailable',
@@ -404,6 +437,7 @@ def publishLlmaoUsage(def model, def updateStatus, def publication = null) {
     report.build = [job: env.JOB_NAME, number: env.BUILD_NUMBER, url: env.BUILD_URL]
     report.result = updateStatus == null ? 'INCOMPLETE' : updateStatus == 0 ? 'SUCCESS' : 'FAILURE'
     report.exitCode = updateStatus
+    report.piAttempt = piAttempt ?: [result: 'SKIPPED']
     if ( publication != null )
         report.publication = publication
     def description = "LLMAO: ${report.result}"
