@@ -231,7 +231,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                 def reportDirectory = "outputs/${containerName}"
                 withEnv([
                     "LLMAO_CONTAINER=${containerName}",
-                    'LLMAO_IMAGE=sling-llmao-pi:1.1.0-jdk21-v3',
+                    'LLMAO_IMAGE=sling-llmao-pi:1.1.0-jdk21-v4',
                     "LLMAO_MODEL=${llmaoConfig.llmaoModel}",
                     "LLMAO_WORKSPACE=${projectWorkspace}",
                     "LLMAO_REPORT_DIR=${pwd()}/${reportDirectory}"
@@ -247,14 +247,10 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                         }
                         stage('Prepare Pi Task') {
                             dir('inputs') {
-                                writeFile file: 'run-pi.sh', text: libraryResource('org/apache/sling/jenkins/llmao/run-pi.sh')
-                                writeFile file: 'tool-output-logger.mjs', text: libraryResource('org/apache/sling/jenkins/llmao/tool-output-logger.mjs')
-                                writeFile file: 'usage-reporter.mjs', text: libraryResource('org/apache/sling/jenkins/llmao/usage-reporter.mjs')
-                                writeFile file: 'pi-events.mjs', text: libraryResource('org/apache/sling/jenkins/llmao/pi-events.mjs')
-                                writeFile file: 'parent-pom.py', text: libraryResource('org/apache/sling/jenkins/llmao/parent-pom.py')
-                                writeFile file: 'verify-build.sh', text: libraryResource('org/apache/sling/jenkins/llmao/verify-build.sh')
+                                ['run.sh', 'llmao.groovy', 'pi-extension.mjs'].each { resource ->
+                                    writeFile file: resource, text: libraryResource("org/apache/sling/jenkins/llmao/${resource}")
+                                }
                                 if ( publishingConfig.llmaoPublish ) {
-                                    writeFile file: 'publish-pr.py', text: libraryResource('org/apache/sling/jenkins/llmao/publish-pr.py')
                                     writeJSON file: 'publish-config.json', json: [
                                         forkRepository: publishingConfig.llmaoForkRepository,
                                         upstreamRepository: publishingConfig.llmaoUpstreamRepository,
@@ -295,26 +291,14 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                         }
                         if ( publishingConfig.llmaoPublish ) {
                             stage('Prepare Pull Request') {
-                                def plan
-                                withEnv(['LLMAO_PUBLISH_ACTION=prepare']) {
-                                    plan = readJSON(text: sh(
-                                        script: libraryResource('org/apache/sling/jenkins/llmao/run-publishing.sh'),
-                                        returnStdout: true
-                                    ).trim(), returnPojo: true)
-                                }
                                 // Read-only to Pi; its writable reports cannot
                                 // change the base commit or expected branch tip.
-                                writeJSON file: 'inputs/publication-plan.json', json: plan
+                                writeJSON file: 'inputs/publication-plan.json', json: llmaoRun('prepare-publication', true)
                             }
                         }
                         def expectedParent
                         stage('Determine Parent Target') {
-                            withEnv(['LLMAO_CHECK=prepare-parent']) {
-                                expectedParent = readJSON(text: sh(
-                                    script: libraryResource('org/apache/sling/jenkins/llmao/run-verification.sh'),
-                                    returnStdout: true
-                                ).trim(), returnPojo: true)
-                            }
+                            expectedParent = llmaoRun('prepare-parent', true)
                             // Inputs are mounted read-only for Pi; its writable reports
                             // cannot change the original parent or selected target.
                             writeJSON file: 'inputs/expected-parent.json', json: expectedParent
@@ -322,12 +306,10 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                         }
                         stage('Run Pi Task') {
                             if ( expectedParent.updateRequired ) {
+                                echo "Model llmao/${llmaoConfig.llmaoModel}, max output tokens=${llmaoConfig.llmaoMaxTokens}"
                                 def piStatus
                                 withCredentials([string(credentialsId: 'llmao-pat', variable: 'LLMAO_PAT')]) {
-                                    piStatus = sh(
-                                        script: libraryResource('org/apache/sling/jenkins/llmao/run-docker.sh'),
-                                        returnStatus: true
-                                    )
+                                    piStatus = llmaoRun('pi')
                                 }
                                 if ( piStatus != 0 ) {
                                     updateStatus = piStatus
@@ -339,13 +321,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                             }
                         }
                         stage('Verify Parent Update') {
-                            def parentStatus
-                            withEnv(['LLMAO_CHECK=check-parent']) {
-                                parentStatus = sh(
-                                    script: libraryResource('org/apache/sling/jenkins/llmao/run-verification.sh'),
-                                    returnStatus: true
-                                )
-                            }
+                            def parentStatus = llmaoRun('check-parent')
                             if ( parentStatus != 0 ) {
                                 updateStatus = parentStatus
                                 error("Parent POM update verification failed (exit code ${parentStatus}).")
@@ -353,12 +329,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                         }
                         stage('Verify Updated Project') {
                             timeout(time: 15, unit: 'MINUTES') {
-                                withEnv(['LLMAO_CHECK=verify-build']) {
-                                    updateStatus = sh(
-                                        script: libraryResource('org/apache/sling/jenkins/llmao/run-verification.sh'),
-                                        returnStatus: true
-                                    )
-                                }
+                                updateStatus = llmaoRun('verify-build')
                                 if ( updateStatus != 0 )
                                     error("Independent mvn clean verify failed (exit code ${updateStatus}).")
                             }
@@ -369,14 +340,9 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                                     // A cancellation must not retain Maven's
                                     // success as the overall publishing result.
                                     updateStatus = null
-                                    withEnv(['LLMAO_PUBLISH_ACTION=publish']) {
-                                        withCredentials([string(credentialsId: publishingConfig.llmaoGithubCredentialsId,
-                                            variable: 'LLMAO_GITHUB_PAT')]) {
-                                            updateStatus = sh(
-                                                script: libraryResource('org/apache/sling/jenkins/llmao/run-publishing.sh'),
-                                                returnStatus: true
-                                            )
-                                        }
+                                    withCredentials([string(credentialsId: publishingConfig.llmaoGithubCredentialsId,
+                                        variable: 'LLMAO_GITHUB_PAT')]) {
+                                        updateStatus = llmaoRun('publish')
                                     }
                                     if ( updateStatus != 0 )
                                         error("Pull request publishing failed (exit code ${updateStatus}).")
@@ -401,9 +367,8 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                                 // Stop writes before archiving, including on Jenkins cancellation.
                                 sh '''
                                     set +x
-                                    docker rm --force "$LLMAO_CONTAINER" >/dev/null 2>&1 || true
-                                    docker rm --force "${LLMAO_CONTAINER}-verify" >/dev/null 2>&1 || true
-                                    docker rm --force "${LLMAO_CONTAINER}-publish" >/dev/null 2>&1 || true
+                                    docker rm --force "$LLMAO_CONTAINER" "${LLMAO_CONTAINER}-verify" \\
+                                      "${LLMAO_CONTAINER}-publish" >/dev/null 2>&1 || true
                                 '''
                                 dir(reportDirectory) {
                                     publishLlmaoUsage(llmaoConfig.llmaoModel, updateStatus, publication)
@@ -413,14 +378,7 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
                             stage('Clean Up') {
                                 sh '''
                                     set +x
-                                    rm -f image/Dockerfile inputs/models.json inputs/settings.json \\
-                                      inputs/system-prompt.txt inputs/prompt_input.txt inputs/run-pi.sh \\
-                                      inputs/tool-output-logger.mjs inputs/usage-reporter.mjs inputs/pi-events.mjs \\
-                                       inputs/parent-pom.py inputs/expected-parent.json inputs/verify-build.sh \\
-                                       inputs/publish-pr.py inputs/publish-config.json inputs/publication-plan.json \\
-                                      publication/pull-request.json
-                                    rm -f "$LLMAO_REPORT_DIR/llmao-usage.json" "$LLMAO_REPORT_DIR/llmao-usage.json.tmp"
-                                    rmdir "$LLMAO_REPORT_DIR" >/dev/null 2>&1 || true
+                                    rm -rf image inputs publication "$LLMAO_REPORT_DIR"
                                 '''
                             }
                         }
@@ -429,6 +387,12 @@ def runLlmaoOnlyBuild(def globalConfig, Map params) {
             }
         }
     }
+}
+
+def llmaoRun(String action, boolean captureJson = false) {
+    String command = "bash inputs/run.sh ${action}"
+    captureJson ? readJSON(text: sh(script: command, returnStdout: true).trim(), returnPojo: true) :
+        sh(script: command, returnStatus: true)
 }
 
 def publishLlmaoUsage(def model, def updateStatus, def publication = null) {

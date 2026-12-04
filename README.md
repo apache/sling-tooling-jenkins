@@ -100,7 +100,7 @@ Provide either an input string or an input file describing the parent upgrade; t
 
 The library runs [Pi](https://pi.dev) in Docker, configured for LLMAO's OpenAI-compatible endpoint at `https://llm.apache.org/v1`, with the selected model and temperature `0.0`. Pi can read, search, edit, and write project files and run shell commands. Automatic extensions, MCP, automatic project instructions, stored sessions, and compaction remain disabled.
 
-A bundled output logger is explicitly loaded. It writes Pi's assistant text, model-response stop reasons/errors, agent/request progress, tool starts and completion status, and tool-result tails to stderr in the Jenkins console. Tool-call summaries include shell commands, paths, and search patterns (up to 2,000 characters), but not file contents supplied to edit/write tools. Assistant text and tool results are limited to their last 6,000 characters; successful file/skill-read contents, prompts, images, and reasoning are not logged. The logger redacts the `LLMAO_PAT` value before truncation and strips ANSI color codes. It does not alter assistant messages or tool results. A JSON lifecycle adapter checks normal completion without exposing protocol records or interpreting assistant prose.
+The bundled Pi extension writes assistant text, model-response stop reasons/errors, agent/request progress, tool starts and completion status, and tool-result tails to stderr in the Jenkins console. Tool-call summaries include shell commands, paths, and search patterns (up to 2,000 characters), but not file contents supplied to edit/write tools. Assistant text and tool results are limited to their last 6,000 characters; successful file/skill-read contents, prompts, images, and reasoning are not logged. The logger redacts the `LLMAO_PAT` value before truncation and strips ANSI color codes. It does not alter assistant messages or tool results. The Groovy runner checks normal completion from Pi's JSON lifecycle events without exposing protocol records or interpreting assistant prose.
 
 Pi retries transient provider/network errors, including HTTP 429 rate limits, up to 10 times per failed model turn at one-minute intervals. Retries stay in the same Pi session, preserving tool history and edits; provider-level retries remain disabled. This polls for quota recovery rather than parsing LLMAO's custom reset timestamp, and the existing job/process timeouts still apply.
 
@@ -145,7 +145,7 @@ For a **single token** that pushes to a public personal fork and opens a PR in a
 
 The publishing workflow:
 
-1. Requires a clean, non-sparse checkout and confirms the configured repository is a public fork of the upstream. Adds `fork` and `llmao-upstream` remotes without changing `origin` or replacing unfamiliar existing remotes. Refreshes the checkout to a detached commit from the configured upstream base **before** Pi runs, so an outdated fork's `master` does not become the PR base.
+1. Requires a clean, non-sparse checkout and confirms the configured repository is a public fork of the upstream. Refreshes the checkout to a detached commit from the configured upstream base **before** Pi runs, so an outdated fork's `master` does not become the PR base.
 2. Captures that base commit and the current remote tip of the fixed **`llmao/update-sling-parent-pom`** branch in a read-only Pi input. No per-build branch is created. Reserve this branch for automation; human work on it can be replaced by later runs.
 3. Runs Pi and both independent checks as before. A failed check never binds the GitHub credential or pushes. An already-current parent skips Pi, committing, pushing, and PR creation.
 4. Uses a fresh publisher container and temporary Git repository to commit the verified tracked/new, non-ignored files. The project is read-only, raw file bytes are hashed without executing project hooks, attribute clean filters, or signing commands, and no project build is run with the GitHub credential. Submodule snapshots and symlink-directory traversal are rejected.
@@ -162,7 +162,7 @@ The commands below run the same Pi version as the Jenkins image, with the same t
 Build the image from this repository root:
 
 ```sh
-docker build --tag sling-llmao-pi:1.1.0-jdk21-v3 resources/org/apache/sling/jenkins/llmao
+docker build --tag sling-llmao-pi:1.1.0-jdk21-v4 resources/org/apache/sling/jenkins/llmao
 ```
 
 Set these paths and model values in Bash, replacing the examples. `SKILLS_DIR` may be the `skills/` root or one skill directory containing `SKILL.md`. `PI_CONFIG_DIR` must be a **minimal** Pi configuration directory containing `models.json` and `settings.json`, and optionally `auth.json`; use the provider/model configuration and credential for the LLM you want to test. Prefer a short-lived credential supplied through an environment variable over storing a key in a file. Do not mount the whole `~/.pi/agent` directory: it can expose unrelated credentials, sessions, extensions, and skills. For LLMAO, set `PI_PROVIDER=llmao`, `PI_MODEL` to a model available to your key, and export `LLMAO_PAT` in the host shell.
@@ -210,7 +210,7 @@ run_pi() {
     --mount "type=bind,source=$SKILLS_DIR,target=/skills,readonly" \
     --mount "type=bind,source=$PI_CONFIG_DIR,target=/config,readonly" \
     --workdir /workspace \
-    sling-llmao-pi:1.1.0-jdk21-v3 \
+    sling-llmao-pi:1.1.0-jdk21-v4 \
     sh -c '
       set -eu
       mkdir -p "$HOME" "$PI_CODING_AGENT_DIR"
@@ -261,7 +261,7 @@ In the Pi TUI, invoke the relevant skill explicitly when desired, for example `/
 
 LLMAO builds that reach the image-build stage publish a console summary, add the observed total to their build description (for example, `LLMAO: SUCCESS | 18420 tokens`), and archive `llmao-usage.json`. Normal non-LLMAO builds are unaffected. No model prices or monetary cost estimates are configured.
 
-A dedicated Pi extension collects gateway-reported usage across all model responses, including tool-calling turns and any usage reported on failed or retried turns. The report contains:
+The bundled Pi extension collects gateway-reported usage across all model responses, including tool-calling turns and any usage reported on failed or retried turns. The report contains:
 
 - `provider`, `model`, and Jenkins `build` metadata (`job`, `number`, and `url`).
 - `result` (`SUCCESS` only after independent verification, `FAILURE` for a failed Pi/parent/build check, or `INCOMPLETE` when the checks did not finish), `exitCode` (the failing check's exit code, or zero after all checks pass), Pi `state`, and `aborted`.
@@ -277,32 +277,14 @@ These are **observed token totals**, not billing records: interrupted requests a
 
 The `ubuntu` agent needs Bash, Git, and access to a **local Docker daemon**. The daemon must see the project and temporary workspaces at the same absolute paths for bind mounts; containerized executors must share those paths with the Docker host. The job also requires the Jenkins Pipeline Utility Steps plugin (`writeJSON`/`readJSON`). No host Node.js, Java, Maven, Pi installation, or Jenkins Docker Pipeline plugin is required.
 
-The library builds `sling-llmao-pi:1.1.0-jdk21-v3` from its [Dockerfile](resources/org/apache/sling/jenkins/llmao/Dockerfile), pinning the official Node 24 and Maven/Temurin 21 images by digest and Pi at version `1.1.0`. The image includes only JDK 21, plus Maven 3.9.16, Git, curl, Python, ripgrep, and `fd` (Ubuntu's `fd-find` exposed under the name Pi expects). Release credentials are not included. Docker's layer cache avoids reinstalling tools on subsequent runs. An uncached build needs Docker Hub, npm, and Ubuntu package repositories; the running container needs LLMAO, GitHub, Maven repositories, and any documentation needed by the skill.
+The library builds `sling-llmao-pi:1.1.0-jdk21-v4` from its [Dockerfile](resources/org/apache/sling/jenkins/llmao/Dockerfile), pinning the official Node 24 and Maven/Temurin 21 images by digest, Pi at `1.1.0`, and Groovy at `4.0.31`. The image includes only JDK 21, plus Maven 3.9.16, Git, curl, Python, ripgrep, and `fd` (Ubuntu's `fd-find` exposed under the name Pi expects). Release credentials are not included. Docker's layer cache avoids reinstalling tools on subsequent runs. An uncached build needs Docker Hub, npm, Maven Central, and Ubuntu package repositories; the running container needs LLMAO, GitHub, Maven repositories, and any documentation needed by the skill.
+
+[`run.sh`](resources/org/apache/sling/jenkins/llmao/run.sh) launches the separate containers. [`llmao.groovy`](resources/org/apache/sling/jenkins/llmao/llmao.groovy) runs inside them for parent checks, Pi lifecycle validation, and publication. Only the [Pi extension](resources/org/apache/sling/jenkins/llmao/pi-extension.mjs) uses JavaScript.
 
 Java 21 is the only available JDK. Both `mvn` and the `mvn21` wrapper use it, and Pi is told to use these commands. No `mvn8`, `mvn11`, or `mvn17` wrappers are installed. `MAVEN_ARGS='-B -ntp'` applies batch mode and suppresses download-progress output for both Maven commands, even when a skill invokes `mvn clean verify` without those flags.
 
 Image building and target selection happen before credential binding. The Pi container receives `LLMAO_PAT` from the Jenkins environment, not as a token value in its command line or configuration files. It runs as the Jenkins user's UID/GID with writable project and usage-report mounts and read-only `.git` and input mounts. Its private configuration, skills checkout, and Maven home/cache live in container-local `/tmp`; host credentials and the Docker socket are not mounted. Verification uses fresh containers with no PAT or writable report mount. The Pi process is bounded to 25 minutes and independent Maven verification to 15 minutes within a 45-minute job timeout. Container removal is attempted on shell exit and again in the Pipeline's `finally` block, along with removal of the temporary input/configuration files.
 
-### Testing
+### Smoke checks
 
-Run offline checks from the repository root:
-
-```sh
-groovy tests/llmao.groovy
-node tests/tool-output-logger.mjs
-node tests/usage-reporter.mjs
-node tests/pi-events.mjs
-python3 tests/verification.py
-python3 tests/publishing.py
-python3 tests/pi-docker.py
-```
-
-These stub Jenkins steps and Docker/Pi output; they require no credentials or LLMAO access. Publishing tests use disposable local Git repositories and a fake GitHub API to check fixed-branch force pushes, exact PR reuse, closed PRs, concurrent writers, upstream races, lost API responses, credential mounts, failure reporting, and hook/filter isolation. They do not push to GitHub or create real PRs. To exercise the real Docker image and Pi CLI against a local mock gateway and a fixture skills repository:
-
-```sh
-docker build --tag sling-llmao-pi:1.1.0-jdk21-v3 resources/org/apache/sling/jenkins/llmao
-python3 tests/pi-docker.py --integration
-python3 tests/verification.py --integration
-```
-
-The offline tests cover latest-release selection, XML namespaces, unchanged/wrong parent versions and coordinates, already-current parents, credential-free verification mounts and exit codes, lifecycle failures, independent-stage failures, usage publishing, and cleanup. The Pi integration test exercises skill discovery/loading, real read/edit/write/find/shell tool calls, assistant/progress/tool console output with private read contents, Java 21 with both Maven commands and the absence of older JDKs/wrappers, Maven batch-mode settings, environment-token authentication, model selection, tracked/new-file diffs, prose/empty answers without a status protocol, API errors, multi-turn token/cache totals, retries, missing/zero usage, cancellation, and container removal. The verification integration test uses live Maven Central metadata and real Maven to check an unchanged parent, an updated parent, a passing fixture build, and a failing fixture build. Both use only disposable fixture projects and do not call LLMAO or update the real project. A real Jenkins run is still required to validate gateway access, usage artifact publishing, and the actual parent-POM migration.
+Before enabling the schedule, run the dedicated job manually with publishing disabled. Check that an outdated parent produces a diff and is verified independently, an already-current parent skips Pi but still runs Maven, and a failed verification never publishes. Inspect `llmao-usage.json` and confirm temporary files and containers are cleaned up. To check publishing, opt in only on a trusted test fork and confirm a second run reuses the open PR for the automation branch.

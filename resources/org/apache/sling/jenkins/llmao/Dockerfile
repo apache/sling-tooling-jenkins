@@ -29,10 +29,18 @@ RUN apt-get update \
 RUN npm install --global --ignore-scripts --no-audit --no-fund \
     @earendil-works/pi-coding-agent@1.1.0
 
+RUN mkdir -p /opt/llmao \
+    && for artifact in groovy groovy-xml; do \
+         curl --fail --silent --show-error \
+           "https://repo.maven.apache.org/maven2/org/apache/groovy/$artifact/4.0.31/$artifact-4.0.31.jar" \
+           --output "/opt/llmao/$artifact.jar" || exit 1; \
+       done \
+    && ln -s /usr/share/maven/lib/gson-*.jar /opt/llmao/gson.jar
+
 RUN printf '#!/bin/sh\nexport JAVA_HOME=/opt/java/openjdk\nexport PATH="$JAVA_HOME/bin:$PATH"\nexec /usr/share/maven/bin/mvn "$@"\n' \
       > /usr/local/bin/mvn21 \
     && chmod +x /usr/local/bin/mvn21
 
 # The Maven entrypoint writes to a root-owned home; initialize a private home
-# in run-pi.sh instead so arbitrary Jenkins executor UIDs can run the image.
+# in run.sh instead so arbitrary Jenkins executor UIDs can run the image.
 ENTRYPOINT []
